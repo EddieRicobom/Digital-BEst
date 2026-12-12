@@ -97,7 +97,7 @@ class AutoSyncWorker(appContext: Context, workerParams: WorkerParameters) : Coro
         return Result.success()
     }
 
-    private suspend fun <T> preferred(
+    private suspend fun <T : Any> preferred(
         client: HealthConnectClient,
         metric: AggregateMetric<T>,
         start: Instant,
@@ -112,7 +112,7 @@ class AutoSyncWorker(appContext: Context, workerParams: WorkerParameters) : Coro
         return combinedValue to if (combinedValue != null) "combined" else null
     }
 
-    private suspend fun <T> readMetric(
+    private suspend fun <T : Any> readMetric(
         client: HealthConnectClient,
         metric: AggregateMetric<T>,
         sourceId: String?,
