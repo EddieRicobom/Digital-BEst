@@ -9,7 +9,7 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         // CI assigns each published APK a monotonically increasing Android version.
-        versionCode (project.findProperty('appVersionCode') ?: '1').toInteger()
+        versionCode = (project.findProperty('appVersionCode') ?: '1').toString().toInteger()
         versionName "1.0.${project.findProperty('appVersionCode') ?: '1'}"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
