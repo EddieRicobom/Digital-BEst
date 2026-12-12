@@ -50,9 +50,19 @@ function todayRange() {
   return { day, startDate: start.toISOString(), endDate: now.toISOString() }
 }
 
-export async function syncHealth(sourceId?: string): Promise<HealthResult> {
+export interface SyncHealthOptions {
+  /** `false` nunca abre a tela de permissões; usa apenas o que já foi autorizado. */
+  requestPermissions?: boolean
+}
+
+export async function syncHealth(sourceId?: string, options: SyncHealthOptions = {}): Promise<HealthResult> {
   await ensureHealthAvailable()
-  const auth = await Health.requestAuthorization({ read: [...readPermissions] })
+  const auth = options.requestPermissions === false
+    ? await Health.checkAuthorization({ read: [...readPermissions] })
+    : await Health.requestAuthorization({ read: [...readPermissions] })
+  if (options.requestPermissions === false && auth.readAuthorized.length === 0) {
+    throw new Error('Nenhuma permissão de saúde autorizada para a leitura automática.')
+  }
   const { day, startDate, endDate } = todayRange()
   const denied = readPermissions.filter(metric => !auth.readAuthorized.includes(metric))
   const read = async (dataType: ActivityMetric | 'distance'): Promise<ActivityTotal> => {

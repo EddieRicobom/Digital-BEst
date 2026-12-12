@@ -128,6 +128,21 @@ describe('leitura do Health Connect', () => {
     await expect(syncHealth()).resolves.toMatchObject({ exerciseMinutes: 15, exerciseTypes: ['Corrida'] })
   })
 
+  it('na leitura automática usa apenas permissões já concedidas e nunca abre o pedido', async () => {
+    checkAuthorization.mockResolvedValue({ readAuthorized: ['steps', 'calories'], readDenied: ['distance', 'workouts'], writeAuthorized: [], writeDenied: [] })
+    query.mockResolvedValue(stepResult(321))
+    await expect(syncHealth(undefined, { requestPermissions: false })).resolves.toMatchObject({ steps: 321, calories: 321, denied: ['distance', 'workouts'] })
+    expect(authorize).not.toHaveBeenCalled()
+    expect(checkAuthorization).toHaveBeenCalledExactlyOnceWith({ read: ['steps', 'calories', 'distance', 'workouts'] })
+  })
+
+  it('falha silenciosamente quando nenhuma permissão foi concedida', async () => {
+    checkAuthorization.mockResolvedValue({ readAuthorized: [], readDenied: ['steps', 'calories', 'distance', 'workouts'], writeAuthorized: [], writeDenied: [] })
+    await expect(syncHealth(undefined, { requestPermissions: false })).rejects.toThrow('Nenhuma permissão de saúde')
+    expect(authorize).not.toHaveBeenCalled()
+    expect(query).not.toHaveBeenCalled()
+  })
+
   it('bloqueia o acesso no navegador sem chamar a ponte nativa', async () => {
     vi.mocked(Capacitor.getPlatform).mockReturnValue('web')
     await expect(syncHealth()).rejects.toThrow('aplicativo Android instalado')

@@ -2,7 +2,11 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import sprites from './sprites.json'
 import { newGame, migrateGame, activePartner, switchPartner, recordForm, applyHealth, evolutionProgress, type Game, type Partner } from './game'
-import { betterMiFitnessSyncPackage, readActivitySources, syncHealth, type ActivitySourceResult } from './health'
+import { betterMiFitnessSyncPackage, readActivitySources, syncHealth, type ActivitySourceResult, type HealthResult } from './health'
+import {
+  consumePendingHealthSync, disableBackgroundSync as disableBackgroundHealthSync, enableBackgroundSync as enableBackgroundHealthSync, isStaleBackgroundSync,
+  readBackgroundSyncState, type BackgroundSyncState, type PendingHealthSync,
+} from './background-health'
 import Arena, { type ArenaMember, type ArenaBattleResult, type ArenaBattleStats } from './Arena.vue'
 import {
   CHIPS, MISSIONS, advanceStreak, applyMissionEvent, battleRewards, bondLevel, bondProgress, chipBonuses, chipCost, chipPrice,
@@ -19,6 +23,32 @@ import AppIcon from './AppIcon.vue'
 import { visualClasses } from './visual-settings'
 import AnimatedSprite from './AnimatedSprite.vue'
 import templates from './templates.json'
+import { Capacitor, registerPlugin } from '@capacitor/core'
+
+const updater = registerPlugin<{ check(): Promise<{ available: boolean; versionName: string }>; install(): Promise<{ permissionRequired: boolean }> }>('AppUpdater')
+const updateAvailable = ref(false)
+const updateVersion = ref('')
+const updateBusy = ref(false)
+const updateMessage = ref('')
+async function checkForUpdate() {
+  if (Capacitor.getPlatform() !== 'android') return
+  try {
+    const result = await updater.check()
+    updateAvailable.value = result.available
+    updateVersion.value = result.versionName
+  } catch { /* A próxima abertura tenta novamente. */ }
+}
+async function installUpdate() {
+  updateBusy.value = true
+  updateMessage.value = ''
+  try {
+    const result = await updater.install()
+    if (result.permissionRequired) updateMessage.value = 'Permita a instalação de aplicativos desta fonte e toque em atualizar novamente.'
+  } catch {
+    updateMessage.value = 'Não foi possível instalar a atualização. Tente novamente.'
+  } finally { updateBusy.value = false }
+}
+onMounted(() => { void checkForUpdate() })
 
 type Evolution = { id: number; digimon: string; image: string; condition: string }
 type Digi = { name: string; images: { href: string }[]; levels: { level: string }[]; nextEvolutions: Evolution[]; priorEvolutions: Evolution[] }
@@ -34,7 +64,14 @@ onUnmounted(() => { if (trainingTimer) clearTimeout(trainingTimer) })
 const hatching = ref(false)
 let hatchTimer: ReturnType<typeof setTimeout> | undefined
 function cancelHatch() { if (hatchTimer) clearTimeout(hatchTimer); hatchTimer = undefined; hatching.value = false }
-function handleVisibility() { if (document.hidden && hatching.value) cancelHatch() }
+function handleVisibility() {
+  if (document.hidden && hatching.value) cancelHatch()
+  if (!document.hidden) {
+    void refreshBackgroundSyncStatus()
+    void applyPendingBackgroundSync()
+    void autoSyncIfDue()
+  }
+}
 onMounted(() => document.addEventListener('visibilitychange', handleVisibility))
 onUnmounted(() => { cancelHatch(); document.removeEventListener('visibilitychange', handleVisibility) })
 const battling = ref(false)
@@ -173,6 +210,15 @@ function touchDaily() {
 }
 watch(todayKey, () => touchDaily())
 onMounted(() => touchDaily())
+onMounted(() => {
+  autoSyncTimer = setInterval(() => { void autoSyncIfDue() }, 60_000)
+  void (async () => {
+    await refreshBackgroundSyncStatus()
+    await applyPendingBackgroundSync()
+    await autoSyncIfDue()
+  })()
+})
+onUnmounted(() => { if (autoSyncTimer) clearInterval(autoSyncTimer) })
 
 function claimMissionReward(id: MissionId) {
   const day = todayKey.value
@@ -205,6 +251,9 @@ const readingSources = ref(false)
 const activitySources = ref<ActivitySourceResult[]>([])
 const sourceError = ref('')
 const syncSources = ref<{steps: string | null; calories: string | null; distance: string | null} | null>(null)
+const backgroundSync = ref<BackgroundSyncState>({ supported: false, scheduled: false, permissionGranted: false, pending: false, lastRun: null, lastError: null })
+const backgroundSyncBusy = ref(false)
+const autoSyncAt = ref<string | null>(null)
 const currentSprite = computed(() => sprites.find(s => s.name.toLowerCase() === selected.value.partner.toLowerCase()))
 const selectedTemplate = computed(() => templates.find(t => t.id === selected.value.templateId))
 const selectedCharacter = computed(() => selectedTemplate.value?.characters.find(c => c.index === selected.value.characterIndex))
@@ -265,19 +314,90 @@ function evolveTemplate(e: MixedEvolution) {
   message.value = `${old} digievoluiu para ${e.target.name}! Herança mantida e +100 bits de marco.${unlocked.length ? ' Nova medalha: ' + unlocked.join(', ') + '.' : ''}`
   void browse(e.target.name)
 }
+type HealthApplication = Pick<HealthResult, 'day' | 'steps' | 'calories' | 'distanceMeters' | 'exerciseMinutes' | 'exerciseTypes' | 'sources'>
+
+function applyHealthResult(result: HealthApplication) {
+  game.value = applyHealth(game.value, result.day, result.steps, result.calories, result.distanceMeters, result.exerciseMinutes, result.exerciseTypes)
+  if (result.steps !== null && result.day === todayKey.value) game.value = withMission(game.value, { type: 'steps', amount: game.value.creditedSteps })
+  syncSources.value = result.sources
+}
+
 async function sync() {
   syncing.value = true
   message.value = ''
   try {
     const result = await syncHealth(betterMiFitnessSyncPackage)
-    syncSources.value = result.sources
-    game.value = applyHealth(game.value, result.day, result.steps, result.calories, result.distanceMeters, result.exerciseMinutes, result.exerciseTypes)
-    if (result.steps !== null && result.day === todayKey.value) game.value = withMission(game.value, { type: 'steps', amount: game.value.creditedSteps })
+    applyHealthResult(result)
     message.value = result.failed.length ? 'Sincronização parcial: alguns dados não puderam ser consultados e aparecem como indisponíveis.' : result.denied.length ? 'Sincronizado. Algumas permissões foram negadas; dados não autorizados aparecem como indisponíveis.' : 'Sincronização concluída. Dados ausentes continuam indisponíveis.'
   } catch (e) {
     message.value = e instanceof Error ? e.message : 'Não foi possível sincronizar.'
   } finally {
     syncing.value = false
+  }
+}
+
+const autoSyncInterval = 3 * 60 * 60 * 1000
+let autoSyncTimer: ReturnType<typeof setInterval> | undefined
+let lastAutoSyncAttempt = 0
+
+async function autoSyncIfDue() {
+  if (syncing.value || document.hidden) return
+  const updated = game.value.updated ? Date.parse(game.value.updated) : 0
+  const now = Date.now()
+  if (Number.isFinite(updated) && updated > 0 && now - updated < autoSyncInterval) return
+  if (now - lastAutoSyncAttempt < autoSyncInterval) return
+  lastAutoSyncAttempt = now
+  syncing.value = true
+  try {
+    const result = await syncHealth(betterMiFitnessSyncPackage, { requestPermissions: false })
+    applyHealthResult(result)
+    autoSyncAt.value = new Date().toISOString()
+  } catch {
+    // Sem permissões ou fora do Android: o botão manual continua disponível.
+  } finally {
+    syncing.value = false
+  }
+}
+
+async function refreshBackgroundSyncStatus() {
+  const state = await readBackgroundSyncState()
+  if (state) backgroundSync.value = state
+}
+
+async function applyPendingBackgroundSync() {
+  const pending: PendingHealthSync | null = await consumePendingHealthSync()
+  if (!pending) return false
+  backgroundSync.value = { ...backgroundSync.value, pending: false, lastRun: pending.syncedAt ?? backgroundSync.value.lastRun }
+  if (pending.day !== todayKey.value || isStaleBackgroundSync(pending, game.value.lastDay, game.value.updated)) return false
+  applyHealthResult(pending)
+  autoSyncAt.value = pending.syncedAt
+  return true
+}
+
+async function activateBackgroundSync() {
+  backgroundSyncBusy.value = true
+  try {
+    backgroundSync.value = await enableBackgroundHealthSync()
+    message.value = 'Leitura em segundo plano ativada. O Android vai sincronizar a cada 3 horas.'
+    void applyPendingBackgroundSync()
+  } catch (e) {
+    message.value = e instanceof Error ? e.message : 'Não foi possível ativar a leitura em segundo plano.'
+  } finally {
+    backgroundSyncBusy.value = false
+    void refreshBackgroundSyncStatus()
+  }
+}
+
+async function deactivateBackgroundSync() {
+  backgroundSyncBusy.value = true
+  try {
+    backgroundSync.value = await disableBackgroundHealthSync()
+    message.value = 'Leitura em segundo plano desativada.'
+  } catch (e) {
+    message.value = e instanceof Error ? e.message : 'Não foi possível desativar a leitura em segundo plano.'
+  } finally {
+    backgroundSyncBusy.value = false
+    void refreshBackgroundSyncStatus()
   }
 }
 async function inspectActivitySources() {
@@ -398,6 +518,12 @@ function evolve(e: Evolution) { if (!canEvolve.value || game.value.vital < 500 |
   <div class="app-shell" :class="[{ 'in-battle': battling }, visualClasses]">
     <header v-if="!battling" class="topbar"><div class="brand-mark">D<span>·</span></div><div><small>DIGITAL COMPANION</small><strong>BE <i>PROJECT</i></strong></div><span class="badge">PROTÓTIPO</span></header>
     <main>
+      <section v-if="updateAvailable && !battling" class="card">
+        <strong>Atualização disponível{{ updateVersion ? `: ${updateVersion}` : '' }}</strong>
+        <p class="muted">Uma nova versão foi encontrada no GitHub.</p>
+        <button :disabled="updateBusy" @click="installUpdate">{{ updateBusy ? 'Preparando atualização…' : 'Atualizar aplicativo' }}</button>
+        <p v-if="updateMessage" class="muted">{{ updateMessage }}</p>
+      </section>
       <section v-if="!battling" class="heading"><div><span class="eyebrow">SEU MUNDO DIGITAL</span><h1>{{ tab === 'parceiro' ? 'Seu parceiro' : tab === 'aventura' ? 'Aventura' : tab === 'evolucao' ? 'Digievolução' : tab === 'nucleo' ? 'Núcleo' : 'Minha atividade' }}</h1></div><div class="signal">● DIGITAL LIFE</div></section>
       <div v-if="!battling" class="wallet-strip">
         <span class="wallet-item"><AppIcon name="coins" :size="15" /><strong>{{ game.bits.toLocaleString('pt-BR') }}</strong><small>BITS</small></span>
@@ -508,7 +634,26 @@ function evolve(e: Evolution) { if (!canEvolve.value || game.value.vital < 500 |
           <ol><li>Sincronize seu relógio ou pulseira com o aplicativo da marca.</li><li>Conecte esse aplicativo ao Health Connect e permita compartilhar atividade.</li><li>Toque no botão acima e autorize a leitura no Android.</li></ol>
           <p class="muted" v-if="syncSources">Última leitura · passos: {{ syncSources.steps === 'selected' ? 'pulseira (Better Mi Fitness Sync)' : syncSources.steps === 'combined' ? 'Health Connect (fontes combinadas)' : 'indisponível' }} · calorias: {{ syncSources.calories === 'selected' ? 'pulseira (Better Mi Fitness Sync)' : syncSources.calories === 'combined' ? 'Health Connect (fontes combinadas)' : 'indisponível' }} · distância: {{ syncSources.distance === 'selected' ? 'pulseira (Better Mi Fitness Sync)' : syncSources.distance === 'combined' ? 'Health Connect (fontes combinadas)' : 'indisponível' }}.</p>
           <p class="muted" v-if="dailyActivity.exerciseTypes.length">Tipos de exercício: {{ dailyActivity.exerciseTypes.join(', ') }}.</p>
-          <p class="muted">Exercícios mostram os minutos cobertos pelas sessões de hoje, sem contar períodos sobrepostos duas vezes. A sincronização acontece ao tocar no botão. O jogo não lê dados em segundo plano.</p>
+          <p class="muted">Exercícios mostram os minutos cobertos pelas sessões de hoje, sem contar períodos sobrepostos duas vezes. O botão faz uma leitura imediata; a opção abaixo permite leituras a cada 3 horas em segundo plano.</p>
+        </section>
+        <section class="panel">
+          <span class="eyebrow">SEGUNDO PLANO</span>
+          <h3>Sincronização a cada 3 horas</h3>
+          <p>No aplicativo Android, o Health Connect pode ser lido mesmo com o app fechado. A leitura fica guardada e entra no jogo na próxima vez que você abrir.</p>
+          <template v-if="backgroundSync.supported">
+            <div class="background-status" :class="{ on: backgroundSync.scheduled }">
+              <span>{{ backgroundSync.scheduled ? 'ATIVO' : 'DESATIVADO' }}</span>
+              <small>{{ backgroundSync.scheduled ? (backgroundSync.permissionGranted ? 'A cada 3 horas · permissão concedida' : 'Agendado, mas a permissão de segundo plano foi removida') : 'Autorize a leitura em segundo plano para ativar' }}</small>
+            </div>
+            <button v-if="!backgroundSync.scheduled" class="primary" type="button" :disabled="backgroundSyncBusy" @click="activateBackgroundSync">{{ backgroundSyncBusy ? 'ATIVANDO…' : 'ATIVAR SEGUNDO PLANO' }}</button>
+            <button v-else class="secondary-battle" type="button" :disabled="backgroundSyncBusy" @click="deactivateBackgroundSync">{{ backgroundSyncBusy ? 'DESATIVANDO…' : 'DESATIVAR SEGUNDO PLANO' }}</button>
+            <p class="muted" v-if="backgroundSync.lastRun">Última leitura em segundo plano: {{ new Date(backgroundSync.lastRun).toLocaleString('pt-BR') }}.</p>
+            <p class="muted" v-if="autoSyncAt">Última sincronização automática: {{ new Date(autoSyncAt).toLocaleString('pt-BR') }}.</p>
+            <p class="notice" v-if="backgroundSync.lastError">{{ backgroundSync.lastError }}</p>
+            <p class="notice" v-if="backgroundSync.scheduled && !backgroundSync.permissionGranted">A permissão de segundo plano não está ativa. Desative e ative novamente para autorizar.</p>
+          </template>
+          <p v-else class="muted">Disponível apenas no aplicativo Android com Health Connect atualizado. No navegador, use a sincronização manual.</p>
+          <p class="muted">O Android pode atrasar a execução para economizar bateria (Doze). A leitura em segundo plano exige uma permissão adicional do Health Connect e pode ser desativada quando quiser.</p>
         </section>
         <VisualSettings />
         <section class="panel">

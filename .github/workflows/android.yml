@@ -3,6 +3,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+permissions:
+  contents: write
+concurrency:
+  group: android-release
+  cancel-in-progress: false
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -23,9 +28,30 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npx cap sync android
-      - run: chmod +x gradlew && ./gradlew assembleDebug
+      - name: Build versioned APK
+        run: chmod +x gradlew && ./gradlew assembleDebug -PappVersionCode=$((GITHUB_RUN_NUMBER + 1))
         working-directory: android
       - uses: actions/upload-artifact@v4
         with:
           name: digital-companion-debug
           path: android/app/build/outputs/apk/debug/*.apk
+      - name: Publish update
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
+            echo "A newer main commit exists; skipping this release."
+            exit 0
+          fi
+          version=$((GITHUB_RUN_NUMBER + 1))
+          tag="android-$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; leaving it unchanged."
+            exit 0
+          fi
+          cp android/app/build/outputs/apk/debug/app-debug.apk digital-companion.apk
+          gh release create "$tag" digital-companion.apk --target "$GITHUB_SHA" \
+            --title "Digital BEst $version" --notes "Atualização Android $version." --latest
