@@ -1,6 +1,8 @@
 import { normalizeChips, normalizeMissions, normalizeRecords, type ChipLevels, type MissionState, type Records } from './progression'
 
 export const PARTNER_LIMIT = 4
+export const RESET_PERCENT = 5
+export const EGG_PRICE = 300
 
 export interface FormRecord {
   name: string
@@ -13,6 +15,7 @@ export interface Partner {
   templateId: string
   characterIndex: number | null
   egg: boolean
+  resets: number
   born: number
   power: number
   stamina: number
@@ -27,6 +30,7 @@ export interface Partner {
 export interface Game {
   version: 2
   partners: Partner[]
+  box: Partner[]
   activePartnerIndex: number
   vital: number
   distance: number
@@ -134,6 +138,7 @@ function restorePartner(value: unknown, legacy: boolean): Partner {
     templateId,
     characterIndex: Number.isInteger(characterIndex) ? characterIndex : null,
     egg,
+    resets: typeof saved.resets === 'number' && Number.isSafeInteger(saved.resets) && saved.resets > 0 ? saved.resets : 0,
     born: born ?? Date.now(),
     power: validActivity(saved.power) ?? 0,
     stamina: validActivity(saved.stamina) ?? 0,
@@ -154,6 +159,9 @@ export function migrateGame(value: unknown): Game {
   return {
     version: 2,
     partners: Array.from({ length: PARTNER_LIMIT }, (_, index) => restorePartner(savedPartners[index], legacy)),
+    box: Array.isArray(saved.box)
+      ? saved.box.map(entry => restorePartner(entry, false)).filter(entry => entry.partner || entry.egg)
+      : [],
     activePartnerIndex: !legacy && validPartnerIndex(saved.activePartnerIndex) ? saved.activePartnerIndex : 0,
     vital: validActivity(saved.vital) ?? 0,
     distance: validActivity(saved.distance) ?? 0,
@@ -188,6 +196,57 @@ export function activePartner(game: Game): Partner {
 export function switchPartner(game: Game, index: number): Game {
   if (!validPartnerIndex(index) || index === game.activePartnerIndex) return game
   return { ...game, activePartnerIndex: index }
+}
+
+export function archivePartner(game: Game): Game {
+  const current = activePartner(game)
+  if (!current.partner && !current.egg) return game
+  const partners = game.partners.slice()
+  partners[game.activePartnerIndex] = restorePartner(null, false)
+  return { ...game, partners, box: [current, ...game.box] }
+}
+
+export function restoreFromBox(game: Game, boxIndex: number, slotIndex: number): Game {
+  if (!validPartnerIndex(slotIndex) || !Number.isInteger(boxIndex) || !game.box[boxIndex]) return game
+  const partners = game.partners.slice()
+  const box = game.box.slice()
+  const previous = partners[slotIndex]
+  partners[slotIndex] = box[boxIndex]
+  if (previous.partner || previous.egg) box[boxIndex] = previous
+  else box.splice(boxIndex, 1)
+  return { ...game, partners, box, activePartnerIndex: slotIndex }
+}
+
+export function eggOffer(game: Game) {
+  const empty = (p: Partner) => !p.partner && !p.egg
+  const slot = empty(activePartner(game)) ? game.activePartnerIndex : game.partners.findIndex(empty)
+  const first = game.box.length === 0 && game.partners.every(empty)
+  return { slot, price: first ? 0 : EGG_PRICE }
+}
+
+export function buyEgg(game: Game, templateId: string, characterIndex: number): Game {
+  const { price, slot } = eggOffer(game)
+  if (game.bits < price || !templateId || !Number.isInteger(characterIndex) || characterIndex < 0) return game
+  const egg = restorePartner({ egg: true, templateId, characterIndex }, false)
+  const bits = game.bits - price
+  if (slot < 0) return { ...game, bits, box: [egg, ...game.box] }
+  const partners = game.partners.slice()
+  partners[slot] = egg
+  return { ...game, partners, bits, activePartnerIndex: slot }
+}
+
+export function resetPartner(game: Game, templateId: string, characterIndex: number): Game {
+  const current = activePartner(game)
+  if (!current.partner || current.egg || !templateId || !Number.isInteger(characterIndex) || characterIndex < 0) return game
+  const partners = game.partners.slice()
+  partners[game.activePartnerIndex] = restorePartner({
+    egg: true, templateId, characterIndex, resets: current.resets + 1,
+  }, false)
+  return { ...game, partners }
+}
+
+export function resetMultiplier(partner: Partner): number {
+  return 1 + partner.resets * RESET_PERCENT / 100
 }
 
 export function applyHealth(g: Game, day: string, steps: number | null, calories: number | null, distanceMeters: number | null = null, exerciseMinutes: number | null = null, exerciseTypes: string[] = []): Game {

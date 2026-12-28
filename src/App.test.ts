@@ -1,14 +1,14 @@
  // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick, type App } from 'vue'
-import { newGame } from './game'
+import { EGG_PRICE, newGame } from './game'
 import { localDayKey } from './progression'
 import AppView from './App.vue'
 
 vi.mock('./Arena.vue', () => ({
   default: {
     name: 'ArenaStub', props: ['team', 'initialMemberId', 'adventure', 'areaLevel'], emits: ['finish'],
-    template: '<div><button data-test-finish @click="$emit(&quot;finish&quot;, {won:true, participantIds: team.map(p => p.id), activeMemberId: team[team.length - 1].id})">Finalizar teste</button><button @click="$emit(&quot;finish&quot;, {won:true, participantIds: [team[0].id], activeMemberId: team[0].id})">Finalizar parcial</button></div>',
+    template: '<div :data-team="JSON.stringify(team)"><button data-test-finish @click="$emit(&quot;finish&quot;, {won:true, participantIds: team.map(p => p.id), activeMemberId: team[team.length - 1].id})">Finalizar teste</button><button @click="$emit(&quot;finish&quot;, {won:true, participantIds: [team[0].id], activeMemberId: team[0].id})">Finalizar parcial</button></div>',
   },
 }))
 vi.mock('./AnimatedSprite.vue', () => ({ default: { name: 'AnimatedSpriteStub', template: '<span />' } }))
@@ -48,18 +48,83 @@ describe('parceiros e aventura na interface', () => {
     expect(saved().distance).toBe(1200)
   })
   it('migra o parceiro antigo e permite chocar outro sem substituí-lo', async () => {
-    localStorage.setItem(key, JSON.stringify({ partner:'Agumon', templateId:'', characterIndex:null, egg:false, vital:123, power:3, stamina:1, battles:2, wins:1, born:100, distance:500, history:[] }))
+    localStorage.setItem(key, JSON.stringify({ partner:'Agumon', templateId:'', characterIndex:null, egg:false, vital:123, power:3, stamina:1, battles:2, wins:1, born:100, distance:500, history:[], bits:EGG_PRICE }))
     await mount()
     expect(host.textContent).toContain('Agumon')
     const slots = host.querySelectorAll<HTMLButtonElement>('.partner-slots button')
     expect(slots).toHaveLength(4)
     slots[1]!.click(); await nextTick()
-    click('SORTEAR OVO'); await nextTick()
+    const before = saved().bits
+    click('COMPRAR OVO'); await nextTick()
+    expect(saved().bits).toBe(before - EGG_PRICE)
     expect(saved().partners[1].egg).toBe(true)
     click('CHOCAR OVO'); vi.advanceTimersByTime(2500); await nextTick()
     expect(saved().partners[1].partner).toBeTruthy()
     expect(saved().partners[0]).toMatchObject({partner:'Agumon', power:3, wins:1})
     expect(saved().vital).toBe(123)
+  })
+  it('oferece só o primeiro ovo grátis, mesmo após arquivar, e bloqueia compras sem saldo', async () => {
+    await mount()
+    const bits = saved().bits
+    click('SORTEAR OVO · GRÁTIS'); await nextTick()
+    expect(saved().bits).toBe(bits)
+    click('Arquivar'); await nextTick()
+    expect(saved().box[0].egg).toBe(true)
+    expect(host.textContent).toContain(`Faltam ${EGG_PRICE - bits} bits`)
+    click('COMPRAR OVO'); await nextTick()
+    expect(saved().partners[0].egg).toBe(false)
+    expect(saved().bits).toBe(bits)
+    click('Caixa · 1'); await nextTick()
+    click('Ovo misterioso'); await nextTick()
+    click('3 · Vazio'); await nextTick()
+    expect(saved().activePartnerIndex).toBe(2)
+    expect(saved().partners[2].egg).toBe(true)
+    expect(saved().box).toHaveLength(0)
+  })
+  it('compra pelo Núcleo com a equipe cheia e permite trocar sem perder quem saiu', async () => {
+    const game = newGame()
+    game.bits = EGG_PRICE
+    game.partners.forEach((p, i) => Object.assign(p, { partner: 'Parceiro ' + i, xp: 34, resets: 2 }))
+    localStorage.setItem(key, JSON.stringify(game)); await mount()
+    const before = saved()
+    click('NÚCLEO'); await nextTick()
+    click('COMPRAR OVO'); await nextTick()
+    expect(saved().partners).toEqual(before.partners)
+    expect(saved().bits).toBe(before.bits - EGG_PRICE)
+    expect(saved().box[0]).toMatchObject({ egg: true, resets: 0 })
+    click('Caixa · 1'); await nextTick()
+    click('Ovo misterioso'); await nextTick()
+    click('2 · Parceiro 1'); await nextTick()
+    expect(saved().box[0]).toEqual(before.partners[1])
+    expect(saved().partners[1].egg).toBe(true)
+  })
+  it('confirma o reset, mantém +5% por ciclo após chocar e aplica o bônus só ao dono na arena', async () => {
+    const game = newGame()
+    Object.assign(game.partners[0], { partner: 'V-mon', templateId: '2116391691469466', characterIndex: 2, resets: 1, power: 4 })
+    game.partners[1].partner = 'Gabumon'
+    localStorage.setItem(key, JSON.stringify(game)); await mount()
+    const before = saved()
+    expect(host.textContent).toContain('945')
+    expect(host.textContent).toContain('3675')
+    expect(host.textContent).toContain('4725')
+    click('Resetar'); await nextTick()
+    expect(host.textContent).toContain('+5% → +10%')
+    click('Cancelar'); await nextTick()
+    expect(saved()).toEqual(before)
+    click('Resetar'); await nextTick()
+    click('Confirmar reset'); await nextTick()
+    expect(saved().partners[0]).toMatchObject({ egg: true, resets: 2, power: 0, partner: '' })
+    expect(saved().bits).toBe(before.bits)
+    click('CHOCAR OVO'); await nextTick()
+    expect(host.querySelector<HTMLButtonElement>('.manager button')?.disabled).toBe(true)
+    vi.advanceTimersByTime(2500); await nextTick()
+    expect(saved().partners[0]).toMatchObject({ resets: 2, egg: false })
+    click('AVENTURA'); await nextTick(); click('EQUIPE'); await nextTick()
+    click('TREINO GRÁTIS'); await nextTick()
+    const team = JSON.parse(host.querySelector('[data-team]')!.getAttribute('data-team')!)
+    expect(team[0].attackBonus).toBeCloseTo(.10)
+    expect(team[0].hpBonus).toBeCloseTo(.10)
+    expect(team[1]).toMatchObject({ attackBonus: 0, hpBonus: 0 })
   })
   it('consome VP compartilhados e modifica somente o parceiro treinado', async () => {
     const game = newGame(); game.vital = 100

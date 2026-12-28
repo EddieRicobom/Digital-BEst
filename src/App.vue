@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import sprites from './sprites.json'
-import { newGame, migrateGame, activePartner, switchPartner, recordForm, applyHealth, evolutionProgress, type Game, type Partner } from './game'
+import {
+  newGame, migrateGame, activePartner, switchPartner, recordForm, applyHealth, evolutionProgress,
+  archivePartner, restoreFromBox, resetPartner, resetMultiplier, RESET_PERCENT, eggOffer, buyEgg, type Game, type Partner,
+} from './game'
+import PartnerManager from './PartnerManager.vue'
 import { betterMiFitnessSyncPackage, readActivitySources, syncHealth, type ActivitySourceResult, type HealthResult } from './health'
 import {
   consumePendingHealthSync, disableBackgroundSync as disableBackgroundHealthSync, enableBackgroundSync as enableBackgroundHealthSync, isStaleBackgroundSync,
@@ -121,8 +125,37 @@ function selectSlot(index: number) {
   if (trainingTimer) clearTimeout(trainingTimer)
   training.value = false
   game.value = switchPartner(game.value, index)
+  browseRequest++
+  loading.value = false
   message.value = ''; digi.value = null; error.value = ''; viewed.value = ''
   if (selected.value.partner) void browse(selected.value.partner)
+}
+function updateTeam(next: Game, notice: string) {
+  if (battling.value || hatching.value || next === game.value) return
+  game.value = next
+  selectSlot(next.activePartnerIndex)
+  message.value = notice
+  playSound('click')
+}
+function archive() {
+  updateTeam(archivePartner(game.value), `${selected.value.partner || 'Ovo'} foi para a caixa. Vaga livre!`)
+}
+function restore(boxIndex: number, slot: number) {
+  const next = restoreFromBox(game.value, boxIndex, slot)
+  const previous = game.value.partners[slot]
+  const moved = previous?.partner || (previous?.egg ? 'Ovo' : '')
+  updateTeam(next, `${activePartner(next).partner || 'Ovo'} na vaga ${slot + 1}.${moved ? ' ' + moved + ' foi para a caixa.' : ''}`)
+}
+function combatBonuses(partner: Partner) {
+  const chips = chipPower.value
+  const bond = Math.max(0, bondLevel(partner.xp) - 1) * 0.02
+  // Apply the permanent multiplier after arena scaling, including for babies without template stats.
+  const multiplier = resetMultiplier(partner)
+  return {
+    attack: (1 + chips.attack + bond) * multiplier - 1,
+    hp: (1 + chips.hp + bond) * multiplier - 1,
+    haste: chips.haste,
+  }
 }
 function arenaMember(partner: Partner, index: number): ArenaMember {
   const template = templates.find(item => item.id === partner.templateId)
@@ -130,12 +163,12 @@ function arenaMember(partner: Partner, index: number): ArenaMember {
   const gallery = sprites.find(item => item.name.toLowerCase() === partner.partner.toLowerCase())
   const stats = getBemStats(partner.templateId, partner.characterIndex)
   const dimStats = dimStatsForArena(partner.templateId, partner.characterIndex)
-  const chips = chipBonuses(game.value.chips)
-  const bond = Math.max(0, bondLevel(partner.xp) - 1) * 0.02
+  const bonuses = combatBonuses(partner)
   return { id: String(index), name: partner.partner, stage: character?.stage ?? 2, baby: (character?.stage ?? 2) < 2,
     templateId: partner.templateId, power: partner.power, stamina: partner.stamina,
-    attackBonus: chips.attack + bond, hpBonus: chips.hp + bond, hasteBonus: chips.haste,
-    baseAttack: stats?.ap ?? dimStats?.ap, baseHp: stats?.hp ?? dimStats?.hp, baseBp: stats?.bp,
+    attackBonus: bonuses.attack, hpBonus: bonuses.hp, hasteBonus: bonuses.haste,
+    baseAttack: stats?.ap ?? dimStats?.ap, baseHp: stats?.hp ?? dimStats?.hp,
+    baseBp: partnerStats(partner)?.bp,
     sprite: character ? `https://dim.digitallink.games${character.previewUrl}` : gallery ? `https://dim.digitallink.games${gallery.previewUrl}` : '',
     sheet: template && character ? `${import.meta.env.BASE_URL}assets/sprites/${template.id}/${character.index}.png` : '' }
 }
@@ -155,10 +188,7 @@ onUnmounted(() => { if (clock) clearInterval(clock) })
 const todayKey = computed(() => localDayKey(new Date(now.value)))
 const chipPower = computed(() => chipBonuses(game.value.chips))
 const chipDeal = computed(() => dailyDeal(todayKey.value))
-const heroBonuses = computed(() => {
-  const bond = Math.max(0, bondLevel(selected.value.xp) - 1) * 0.02
-  return { attack: chipPower.value.attack + bond, hp: chipPower.value.hp + bond, haste: chipPower.value.haste }
-})
+const heroBonuses = computed(() => combatBonuses(selected.value))
 const activeBond = computed(() => bondProgress(selected.value.xp))
 const streakFactor = computed(() => streakMultiplier(game.value.streak))
 const nextMilestone = computed(() => nextStreakMilestone(game.value.streak))
@@ -176,7 +206,7 @@ const missionCards = computed(() => MISSIONS.map(definition => {
 const claimableCount = computed(() => missionCards.value.filter(card => card.claimable).length)
 const missionsDone = computed(() => missionCards.value.every(card => card.claimed))
 const activeStage = computed(() => selectedCharacter.value?.stage ?? 2)
-const areasCleared = computed(() => Math.max(0, ...game.value.partners.map(partner => partner.adventureLevel + 1)))
+const areasCleared = computed(() => [...game.value.partners, ...game.value.box].reduce((best, p) => Math.max(best, p.adventureLevel + 1), 0))
 const medalsList = computed(() => medals(game.value.records, activeStage.value, areasCleared.value, game.value.streak))
 const areaRecord = computed(() => game.value.records.bestScores[String(selected.value.adventureLevel + 1)] ?? 0)
 
@@ -257,7 +287,13 @@ const autoSyncAt = ref<string | null>(null)
 const currentSprite = computed(() => sprites.find(s => s.name.toLowerCase() === selected.value.partner.toLowerCase()))
 const selectedTemplate = computed(() => templates.find(t => t.id === selected.value.templateId))
 const selectedCharacter = computed(() => selectedTemplate.value?.characters.find(c => c.index === selected.value.characterIndex))
-const selectedStats = computed(() => getBemStats(selected.value.templateId, selected.value.characterIndex) ?? getDimStats(selected.value.templateId, selected.value.characterIndex))
+function partnerStats(partner: Partner) {
+  const base = getBemStats(partner.templateId, partner.characterIndex) ?? getDimStats(partner.templateId, partner.characterIndex)
+  if (!base || !partner.resets) return base
+  const scale = (value: number) => Number((value * resetMultiplier(partner)).toFixed(2))
+  return { ap: scale(base.ap), hp: scale(base.hp), bp: scale(base.bp) }
+}
+const selectedStats = computed(() => partnerStats(selected.value))
 function formLineName(id: string | null) { const template = templates.find(item => item.id === id); return template ? `${template.type} · ${template.name}` : undefined }
 const spriteUrl = computed(() => selectedCharacter.value ? `https://dim.digitallink.games${selectedCharacter.value.previewUrl}` : currentSprite.value ? `https://dim.digitallink.games${currentSprite.value.previewUrl}` : digi.value?.name === selected.value.partner ? digi.value.images[0]?.href : '')
 const spriteSheet = computed(() => selectedTemplate.value && selectedCharacter.value ? `${import.meta.env.BASE_URL}assets/sprites/${selectedTemplate.value.id}/${selectedCharacter.value.index}.png` : '')
@@ -275,7 +311,26 @@ async function browse(name: string) { if (!name) return; const request = ++brows
 onMounted(() => { if (selected.value.partner) void browse(selected.value.partner) })
 const eggPool = templates.filter(t => t.id !== '843b04f90bb09dbd').flatMap(t => t.characters.filter(c => c.stage === 0 && t.evolutions.some(e => e.from === c.index && e.adventureLevel === 65535)).map(c => ({ t, c })))
 const eggTemplateCount = new Set(eggPool.map(item => item.t.id)).size
-function drawEgg() { if (!eggPool.length) { message.value = 'Nenhum ovo disponível.'; return } const pick = eggPool[Math.floor(Math.random()*eggPool.length)]!; selected.value.templateId = pick.t.id; selected.value.characterIndex = pick.c.index; selected.value.egg = true; localStorage.setItem(key, JSON.stringify(game.value)); message.value = 'Um ovo misterioso chegou! Toque em chocar para descobrir seu parceiro.' }
+const offer = computed(() => eggOffer(game.value))
+const eggButton = computed(() => offer.value.price ? `COMPRAR OVO · ${offer.value.price} BITS` : 'SORTEAR OVO · GRÁTIS')
+const missingBits = computed(() => Math.max(0, offer.value.price - game.value.bits))
+function drawEgg(reset = false) {
+  if (hatching.value || battling.value) return
+  if (!reset && (missingBits.value || (tab.value === 'parceiro' && (selected.value.partner || selected.value.egg)))) return
+  if (!eggPool.length) { message.value = 'Nenhum ovo disponível.'; return }
+  const pick = eggPool[Math.floor(Math.random() * eggPool.length)]!
+  if (reset) {
+    const next = resetPartner(game.value, pick.t.id, pick.c.index)
+    updateTeam(next, `Novo ovo! Bônus permanente de +${activePartner(next).resets * RESET_PERCENT}% em AP, HP e BP.`)
+    return
+  }
+  const { slot } = offer.value
+  const next = buyEgg(game.value, pick.t.id, pick.c.index)
+  if (next === game.value) return
+  updateTeam(next, slot < 0 ? 'Equipe cheia. Seu novo ovo está na caixa!' : `Ovo misterioso na vaga ${slot + 1}! Toque em chocar para descobrir seu parceiro.`)
+  tab.value = 'parceiro'
+  window.scrollTo(0, 0)
+}
 function hatch() {
   if (!selected.value.egg || !selectedCharacter.value || hatching.value) return
   hatching.value = true
@@ -534,14 +589,37 @@ function evolve(e: Evolution) { if (!canEvolve.value || game.value.vital < 500 |
       <div v-if="!battling" class="partner-slots" role="group" aria-label="Selecionar parceiro">
         <button v-for="(slot, index) in game.partners" :key="index" type="button" :disabled="hatching" :class="{ active: game.activePartnerIndex === index }" :aria-pressed="game.activePartnerIndex === index" @click="selectSlot(index)"><strong>{{ index + 1 }}</strong><span>{{ slot.partner || (slot.egg ? 'Ovo' : 'Vazio') }}</span></button>
       </div>
+      <PartnerManager v-if="tab === 'parceiro' && !battling" :game="game" :busy="hatching"
+        @archive="archive" @restore="restore" @reset="drawEgg(true)" />
       <p v-if="message" class="notice" role="status">{{ message }}</p>
-      <template v-if="tab === 'parceiro' && !selected.partner"><section class="panel egg-panel"><span class="eyebrow">UMA NOVA AVENTURA</span><h2>{{ selected.egg ? "Um ovo misterioso!" : "Um novo parceiro" }}</h2><div v-if="selected.egg" class="egg-display" :class="{ hatching }"><AnimatedSprite :sheet="eggSheet" label="Ovo digital" :frames="hatching ? [0, 1, 2, 3, 4, 5, 6, 7] : [0, 1]" :interval="300" :frame-width="32" :frame-height="40" :frame-count="8" /></div><div v-else class="egg-symbol" aria-hidden="true">?</div><p v-if="hatching" role="status">O ovo está chocando…</p><p v-else>{{ selected.egg ? "Um template e um bebê foram sorteados. Choque o ovo para descobrir seu parceiro e sua linha." : 'Sorteie um ovo entre ' + eggTemplateCount + ' linhas BEM e DIM disponíveis.' }}</p><button class="primary" v-if="!selected.egg" @click="drawEgg">SORTEAR OVO</button><button class="primary" v-else :disabled="hatching" @click="hatch">{{ hatching ? "CHOCANDO…" : "CHOCAR OVO" }}</button></section></template><template v-else-if="tab === 'parceiro'">
+      <template v-if="tab === 'parceiro' && !selected.partner">
+        <section class="panel egg-panel">
+          <span class="eyebrow">UMA NOVA AVENTURA</span>
+          <h2>{{ selected.egg ? 'Um ovo misterioso!' : 'Um novo parceiro' }}</h2>
+          <template v-if="selected.egg">
+            <div class="egg-display" :class="{ hatching }">
+              <AnimatedSprite :sheet="eggSheet" label="Ovo digital" :frames="hatching ? [0, 1, 2, 3, 4, 5, 6, 7] : [0, 1]" :interval="300" :frame-width="32" :frame-height="40" :frame-count="8" />
+            </div>
+            <p v-if="hatching" role="status">O ovo está chocando…</p>
+            <p v-else>Choque o ovo para descobrir seu parceiro e sua linha.</p>
+            <button class="primary" :disabled="hatching" @click="hatch">{{ hatching ? 'CHOCANDO…' : 'CHOCAR OVO' }}</button>
+          </template>
+          <template v-else>
+            <div class="egg-symbol" aria-hidden="true">?</div>
+            <p>{{ offer.price ? 'Compre um ovo aleatório' : 'Ganhe seu primeiro ovo' }} entre {{ eggTemplateCount }} linhas BEM e DIM.</p>
+            <button class="primary" :disabled="!!missingBits" @click="drawEgg()">{{ eggButton }}</button>
+            <p v-if="missingBits" class="muted">Faltam {{ missingBits }} bits. Complete missões ou batalhe para ganhar mais.</p>
+            <p v-if="game.box.length" class="muted">Você também pode trazer um parceiro ou ovo da caixa de graça.</p>
+          </template>
+        </section>
+      </template>
+      <template v-else-if="tab === 'parceiro'">
         <section class="device"><div class="device-top"><span>PARTNER / 0{{ game.activePartnerIndex + 1 }}</span><span>● DIGITAL LIFE</span></div><div class="screen"><div class="screen-grid"></div><div class="screen-meta"><span>VITAL BRACELET</span><span>BE</span></div><div class="sprite-wrap"><AnimatedSprite :sheet="spriteSheet" :fallback="spriteUrl || ''" :label="selected.partner" :frames="training ? ((selectedCharacter?.stage ?? 2) < 2 ? [0, 8] : [6, 7]) : [0, 1]" :interval="350" /></div><div class="screen-bottom"><span>PARTNER ONLINE</span><span>◆ ◆ ◆</span></div></div><div class="partner-info"><div><small>SEU PARCEIRO</small><h2>{{ selected.partner }}</h2><p>{{ digi?.name === selected.partner ? digi.levels.map(x => x.level).join(' / ') : 'Digimon' }}</p></div><div class="vital"><small>VITAL POINTS</small><strong>{{ game.vital.toLocaleString('pt-BR') }}</strong><span>VP</span></div></div><p class="credit" v-if="selectedTemplate">Template e sprite: {{ selectedTemplate.name }} · Digital Link</p><p class="credit" v-else-if="currentSprite">Sprite: {{ currentSprite.author }} · Digital Link</p><p class="credit" v-else>Imagem Digi-API quando disponível</p></section>
         <div class="stats"><div><small>FORÇA</small><strong>{{ selected.power }}</strong><span>treinos</span></div><div><small>RESISTÊNCIA</small><strong>{{ selected.stamina }}</strong><span>treinos</span></div><div><small>VITÓRIAS</small><strong>{{ selected.wins }}</strong><span>{{ selected.battles }} batalhas</span></div></div>
         <button v-if="readyEvolutions" type="button" class="evolution-ready" @click="tab = 'evolucao'">✦ {{ readyEvolutions }} {{ readyEvolutions > 1 ? 'EVOLUÇÕES PRONTAS' : 'EVOLUÇÃO PRONTA' }} · VER CAMINHOS →</button>
         <section class="panel bond-panel"><div class="section-title"><div><span class="eyebrow">LAÇO DIGITAL</span><h3>Vínculo nível {{ activeBond.level }}</h3></div><span class="pill">{{ selected.xp.toLocaleString('pt-BR') }} XP</span></div><div class="progress bond-progress" role="progressbar" aria-label="Progresso do vínculo" :aria-valuenow="activeBond.current" :aria-valuemax="activeBond.needed"><span :style="{width: activeBond.percent + '%'}"></span></div><p class="muted">+2% de dano e +2% de vida por nível. Batalhas e treinos aumentam o vínculo; evoluções preservam tudo.</p></section>
         <section class="panel mission-panel"><div class="section-title"><div><span class="eyebrow">MISSÕES DIÁRIAS</span><h3>Recompensas de hoje</h3></div><span class="pill" :class="{ ready: claimableCount }">{{ claimableCount ? claimableCount + ' pronta' + (claimableCount > 1 ? 's' : '') : missionsDone ? 'concluídas' : 'em andamento' }}</span></div><ul class="mission-list"><li v-for="card in missionCards" :key="card.definition.id" :class="{ done: card.complete, claimed: card.claimed }"><div class="mission-icon"><AppIcon :name="card.definition.icon" :size="16" /></div><div class="mission-copy"><strong>{{ card.definition.name }}</strong><small>{{ card.definition.description }} · {{ card.definition.reward }} bits</small><div class="mission-bar"><span :style="{width: card.percent + '%'}"></span></div><small>{{ card.progress }}/{{ card.definition.target }}</small></div><button v-if="card.claimable" type="button" class="mini-claim" @click="claimMissionReward(card.definition.id)">RESGATAR</button><span v-else class="mission-state">{{ card.claimed ? '✓' : card.percent + '%' }}</span></li></ul><p class="muted">Sequência: {{ game.streak }} dia{{ game.streak === 1 ? '' : 's' }} · x{{ streakFactor.toFixed(2) }} em bits. O bônus diário entra ao abrir o app.</p></section>
-        <section class="panel" v-if="selectedStats"><span class="eyebrow">DADOS DO TEMPLATE {{ selectedTemplate?.type || 'BEM' }}</span><h3>Atributos originais</h3><div class="stats"><div><small>AP</small><strong>{{ selectedStats.ap }}</strong><span>ataque</span></div><div><small>HP</small><strong>{{ selectedStats.hp }}</strong><span>vida</span></div><div><small>BP</small><strong>{{ selectedStats.bp }}</strong><span>valor BEM</span></div></div><p class="muted">AP e HP são adaptados à escala da arena. BP é exibido na escala original.</p></section><p v-else class="muted">Este estágio não tem atributos disponíveis; a arena usa valores iniciais.</p><section class="panel"><div class="section-title"><div><span class="eyebrow">MAIS FORTE A CADA DIA</span><h3>Treinar parceiro</h3></div><span class="pill">25 VP</span></div><div class="actions"><button @click="train('power')"><AppIcon name="power" :size="21" /><span>Treino de força<small>Aumenta AP e vínculo</small></span><strong>↗</strong></button><button @click="train('stamina')"><AppIcon name="stamina" :size="21" /><span>Treino de resistência<small>Aumenta HP e vínculo</small></span><strong>↗</strong></button></div></section>
+        <section class="panel" v-if="selectedStats"><span class="eyebrow">DADOS DO TEMPLATE {{ selectedTemplate?.type || 'BEM' }}</span><h3>{{ selected.resets ? "Atributos com bônus permanente" : "Atributos originais" }}</h3><div class="stats"><div><small>AP</small><strong>{{ selectedStats.ap }}</strong><span>ataque</span></div><div><small>HP</small><strong>{{ selectedStats.hp }}</strong><span>vida</span></div><div><small>BP</small><strong>{{ selectedStats.bp }}</strong><span>poder</span></div></div><p class="muted">AP e HP são adaptados à escala da arena. BP é apenas informativo.</p></section><p v-else class="muted">Este estágio não tem atributos disponíveis; a arena usa valores iniciais.</p><section class="panel"><div class="section-title"><div><span class="eyebrow">MAIS FORTE A CADA DIA</span><h3>Treinar parceiro</h3></div><span class="pill">25 VP</span></div><div class="actions"><button @click="train('power')"><AppIcon name="power" :size="21" /><span>Treino de força<small>Aumenta AP e vínculo</small></span><strong>↗</strong></button><button @click="train('stamina')"><AppIcon name="stamina" :size="21" /><span>Treino de resistência<small>Aumenta HP e vínculo</small></span><strong>↗</strong></button></div></section>
       </template>
       <template v-else-if="tab === 'aventura' && !selected.partner"><section class="panel"><p>Choque seu ovo antes de começar a aventura.</p></section></template><template v-else-if="tab === 'aventura'"><Arena v-if="battling" :team="combatTeam" :initial-member-id="combatInitial" :adventure="areaBattle" :area-level="challengeArea" :bonuses="heroBonuses" @stats="recordBattleStats" @finish="battleFinished" /><template v-else><section class="panel adventure"><span class="eyebrow">EXPEDIÇÃO</span><h2>Área {{ selected.adventureLevel + 1 }}</h2>
       <div class="progress-head"><span>PASSOS PARA A ÁREA</span><strong>{{ areaSteps.toLocaleString('pt-BR') }} / 1.000</strong></div>
@@ -568,6 +646,14 @@ function evolve(e: Evolution) { if (!canEvolve.value || game.value.vital < 500 |
           </div>
           <p class="muted">Bits vêm de batalhas, missões, sequência diária e primeiras conquistas de área. O multiplicador da sequência cresce até x1,48.</p>
           <p v-if="nextMilestone" class="muted">Próximo marco: <strong>{{ nextMilestone }} dias</strong> de sequência, com recompensa extra. Marcos em 3, 7, 14, 30 e 60 dias.</p>
+        </section>
+        <section class="panel">
+          <span class="eyebrow">INCUBADORA</span>
+          <h3>Ovo misterioso</h3>
+          <p class="muted">Uma das {{ eggTemplateCount }} linhas BEM e DIM será sorteada.
+            {{ offer.slot < 0 ? 'A equipe está cheia. O ovo vai para a caixa.' : 'O ovo vai para a vaga ' + (offer.slot + 1) + ' da equipe.' }}</p>
+          <button class="primary" type="button" :disabled="!!missingBits || hatching" @click="drawEgg()">{{ eggButton }}</button>
+          <p v-if="missingBits" class="muted">Faltam {{ missingBits }} bits. Complete missões ou batalhe para ganhar mais.</p>
         </section>
         <section class="panel" v-if="selected.partner">
           <div class="section-title"><div><span class="eyebrow">LAÇO DIGITAL</span><h3>{{ selected.partner }} · Nível {{ activeBond.level }}</h3></div><span class="pill">{{ selected.xp.toLocaleString('pt-BR') }} XP</span></div>

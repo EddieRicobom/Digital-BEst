@@ -1,5 +1,87 @@
 import { describe, expect, it } from 'vitest'
-import { activePartner, applyHealth, evolutionProgress, migrateGame, newGame, recordForm, switchPartner } from './game'
+import {
+  EGG_PRICE, activePartner, applyHealth, archivePartner, buyEgg, evolutionProgress, migrateGame,
+  newGame, recordForm, resetPartner, restoreFromBox, switchPartner,
+} from './game'
+
+describe('caixa e reinício de parceiros', () => {
+  it('cobra por novos ovos mesmo com o primeiro na caixa e prioriza a vaga ativa', () => {
+    const first = buyEgg(newGame(), 'linha', 0)
+    const archived = archivePartner(first)
+    archived.bits = EGG_PRICE - 1
+    expect(buyEgg(archived, 'linha', 1)).toBe(archived)
+    archived.bits = EGG_PRICE * 2
+    const next = buyEgg(switchPartner(archived, 3), 'linha', 1)
+    expect(activePartner(next)).toMatchObject({ egg: true, characterIndex: 1, resets: 0 })
+    expect(next.activePartnerIndex).toBe(3)
+    expect(next.bits).toBe(EGG_PRICE)
+    const last = buyEgg(next, 'linha', 2)
+    expect(last.activePartnerIndex).toBe(0)
+    expect(last.bits).toBe(0)
+    expect(last.box).toEqual([activePartner(first)])
+    expect(last.partners[3]).toEqual(activePartner(next))
+  })
+
+  it('arquiva e restaura um parceiro preservando seus dados e trocando o slot ocupado', () => {
+    const game = newGame()
+    const original = activePartner(game)
+    Object.assign(original, {
+      partner: 'Agumon', templateId: 'agumon', characterIndex: 0, egg: false,
+      born: 123, power: 3, stamina: 2, battles: 5, wins: 4, xp: 12, resets: 2,
+      history: ['Treino concluído.'], forms: [{ name: 'Agumon', templateId: 'agumon', timestamp: 123 }],
+    })
+    const saved = structuredClone(original)
+    const archived = archivePartner(game)
+    expect(archived.partners[0]).toMatchObject({ partner: '', egg: false })
+    expect(archived.box).toContainEqual(saved)
+    const boxIndex = archived.box.findIndex(partner => partner.partner === 'Agumon')
+    const occupied = activePartner(archived)
+    Object.assign(occupied, { partner: 'Gabumon', templateId: 'gabumon', power: 7 })
+    recordForm(occupied, occupied.partner, occupied.templateId, occupied.born)
+    const displaced = structuredClone(occupied)
+    const restored = restoreFromBox(archived, boxIndex, archived.activePartnerIndex)
+    expect(activePartner(restored)).toEqual(saved)
+    expect(restored.box[boxIndex]).toEqual(displaced)
+    expect(migrateGame(JSON.parse(JSON.stringify(restored)))).toEqual(restored)
+  })
+
+  it('arquiva ovos e restaura em um slot vazio', () => {
+    const game = migrateGame({ templateId: 'agumon', characterIndex: 0, egg: true, resets: 1 })
+    const egg = structuredClone(activePartner(game))
+    const archived = archivePartner(game)
+    expect(archived.box).toContainEqual(egg)
+    const restored = restoreFromBox(archived, archived.box.findIndex(partner => partner.egg), 2)
+    expect(restored.activePartnerIndex).toBe(2)
+    expect(activePartner(restored)).toEqual(egg)
+  })
+
+  it('reinicia um parceiro chocado como ovo limpo e incrementa os reinícios', () => {
+    const game = migrateGame({
+      partner: 'Agumon', templateId: 'agumon', born: 123, power: 4, stamina: 3,
+      battles: 5, wins: 4, xp: 20, resets: 2, history: ['Treino concluído.'],
+    })
+    const reset = resetPartner(game, 'gabumon', 4)
+    expect(activePartner(reset)).toMatchObject({
+      partner: '', templateId: 'gabumon', characterIndex: 4, egg: true, resets: 3,
+      power: 0, stamina: 0, battles: 0, wins: 0, xp: 0, forms: [],
+    })
+    expect(migrateGame(JSON.parse(JSON.stringify(reset)))).toEqual(reset)
+    expect(resetPartner(reset, 'agumon', 0)).toBe(reset)
+  })
+
+  it('migra saves sem caixa e rejeita operações inválidas', () => {
+    const game = migrateGame({ version: 2, partners: [{ partner: 'Agumon', templateId: 'agumon' }] })
+    expect(game.box).toEqual([])
+    expect(activePartner(game).resets).toBe(0)
+    const empty = switchPartner(game, 1)
+    expect(archivePartner(empty)).toBe(empty)
+    expect(restoreFromBox(game, 0, 0)).toBe(game)
+    const archived = archivePartner(game)
+    expect(restoreFromBox(archived, -1, 0)).toBe(archived)
+    expect(restoreFromBox(archived, 0, 4)).toBe(archived)
+    expect(resetPartner(archived, 'agumon', 0)).toBe(archived)
+  })
+})
 
 describe('equipe de parceiros', () => {
   it('migra o parceiro e os créditos de saúde do save anterior', () => {
